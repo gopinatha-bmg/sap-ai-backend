@@ -1,0 +1,996 @@
+import os
+import re
+import sys
+from dotenv import load_dotenv
+from datetime import datetime
+
+# Load .env FIRST before any imports that use it
+load_dotenv()
+
+from django.conf import settings
+from django.http import JsonResponse, StreamingHttpResponse
+from .services.sap_client import SAPClient
+from .services.realtime_monitor import get_monitor
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_http_methods
+from .models import DetectedAnomaly, Rule, RuleSimulation
+import json
+import time
+from langchain_core.messages import HumanMessage
+
+CHAT_STATES = {}
+
+
+def _ensure_rule_agent_path():
+    agent_path = None
+
+    if hasattr(settings, 'AGENT_PATH') and settings.AGENT_PATH:
+        agent_path = os.fspath(settings.AGENT_PATH)
+    else:
+        # Fallback: BASE_DIR is Backend, WORKSPACE_ROOT is parent
+        workspace_root = os.path.dirname(settings.BASE_DIR)
+        agent_path = os.path.join(workspace_root, 'AI-Powered-Smart-Screener-agent', 'rule_agent')
+
+    # Verify path exists
+    if agent_path and os.path.isdir(agent_path):
+        if agent_path not in sys.path:
+            sys.path.insert(0, agent_path)
+        return True
+    
+    return False
+
+
+def _reload_rule_agent_modules():
+    if not _ensure_rule_agent_path():
+        raise RuntimeError(f"Rule agent path not found")
+    modules_to_reload = [key for key in list(sys.modules.keys()) if 'rule_agent' in key.lower() or key.startswith('agent')]
+    for module_name in modules_to_reload:
+        sys.modules.pop(module_name, None)
+
+
+
+def test_sap_connection(request):
+    client = SAPClient()
+
+    try:
+        result = client.check_connection()
+        status_code = 200 if result["status"] == "connected" else 503
+        return JsonResponse(result, status=status_code)
+    except Exception as e:
+        return JsonResponse({
+            "status": "error",
+            "message": str(e)
+        }, status=500)
+
+
+@csrf_exempt
+@require_http_methods(["GET"])
+def realtime_sap_stream(request):
+    """
+    Server-Sent Events (SSE) endpoint for real-time SAP data streaming
+    """
+    def event_stream():
+        monitor = get_monitor()
+        
+        if not monitor.is_running:
+            monitor.start()
+
+        # Send initial data
+        current_data = monitor.get_current_data()
+        if current_data:
+            yield f"data: {json.dumps(current_data)}\n\n"
+
+        # Keep connection open and send updates
+        last_data = current_data
+        try:
+            while True:
+                time.sleep(1)
+                new_data = monitor.get_current_data()
+                
+                if new_data and new_data != last_data:
+                    yield f"data: {json.dumps(new_data)}\n\n"
+                    last_data = new_data
+        except GeneratorExit:
+            pass
+
+    response = StreamingHttpResponse(event_stream(), content_type="text/event-stream")
+    response['Cache-Control'] = 'no-cache'
+    response['X-Accel-Buffering'] = 'no'
+    return response
+
+
+@csrf_exempt
+@require_http_methods(["GET"])
+def sap_realtime_data(request):
+    """
+    Get current SAP real-time data
+    """
+    try:
+        monitor = get_monitor()
+        
+        if not monitor.is_running:
+            monitor.start()
+
+        current_data = monitor.get_current_data()
+        
+        if not current_data:
+            # If no data yet, make a direct call
+            client = SAPClient()
+            current_data = {
+                "status": "connected",
+                "badge": client.get_badge_number(),
+                "notifications": client.get_notifications()
+            }
+
+        return JsonResponse({
+            "status": "success",
+            "data": current_data,
+            "connection_status": monitor.get_connection_status()
+        })
+    except Exception as e:
+        return JsonResponse({
+            "status": "error",
+            "message": str(e)
+        }, status=500)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def start_realtime_monitoring(request):
+    """
+    Start real-time SAP monitoring
+    """
+    try:
+        body = json.loads(request.body)
+        poll_interval = body.get('poll_interval', 5)
+        
+        monitor = get_monitor(poll_interval)
+        monitor.start()
+        
+        return JsonResponse({
+            "status": "success",
+            "message": "Real-time monitoring started",
+            "poll_interval": poll_interval
+        })
+    except Exception as e:
+        return JsonResponse({
+            "status": "error",
+            "message": str(e)
+        }, status=500)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def stop_realtime_monitoring(request):
+    """
+    Stop real-time SAP monitoring
+    """
+    try:
+        monitor = get_monitor()
+        monitor.stop()
+        
+        return JsonResponse({
+            "status": "success",
+            "message": "Real-time monitoring stopped"
+        })
+    except Exception as e:
+        return JsonResponse({
+            "status": "error",
+            "message": str(e)
+        }, status=500)
+def sap_api(request):
+    """
+    Generic SAP API endpoint for AI Agent integration
+    """
+    client = SAPClient()
+
+    try:
+        # Get endpoint from query parameter or request body
+        if request.method == "GET":
+            endpoint = request.GET.get('endpoint')
+            params = request.GET.dict()
+            params.pop('endpoint', None)  # Remove endpoint from params
+        else:  # POST
+            body = json.loads(request.body)
+            endpoint = body.get('endpoint')
+            params = body.get('params', {})
+
+        if not endpoint:
+            return JsonResponse({
+                "status": "error",
+                "message": "endpoint parameter is required"
+            }, status=400)
+
+        if request.method == "GET":
+            data = client.get(endpoint, params)
+        else:
+            data = client.post(endpoint, params)
+
+        return JsonResponse({
+            "status": "success",
+            "sap_response": data
+        })
+
+    except Exception as e:
+        return JsonResponse({
+            "status": "error",
+            "message": str(e)
+        }, status=500)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def rule_agent_api(request):
+
+    try:
+        body = json.loads(request.body)
+
+        user_input = body.get("message")
+        session_id = body.get("sessionId")
+
+        if not user_input:
+            return JsonResponse({
+                "status": "error",
+                "message": "message is required"
+            }, status=400)
+
+        if not session_id:
+            session_id = "default"
+
+        # Dynamic import
+        import sys
+        import os
+
+        AGENT_PATH = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "..",
+                "AI-Powered-Smart-Screener-agent",
+                "rule_agent"
+            )
+        )
+
+        if AGENT_PATH not in sys.path:
+            sys.path.insert(0, AGENT_PATH)
+
+        from agent.graph import build_graph
+
+        graph = build_graph()
+
+        # Restore previous state
+        state = CHAT_STATES.get(session_id)
+
+        # First conversation
+        if not state:
+            state = {
+                "messages": [],
+                "intent": None,
+                "required_fields": None,
+                "collected_fields": {},
+                "missing_fields": [],
+                "explained": False,
+                "approved": False,
+                "cds_delivered": False,
+                "cds_review_done": False,
+                "session_ended": False,
+                "cds_code": None,
+            }
+
+        # Invoke graph with previous state
+        state = graph.invoke({
+            **state,
+            "messages": [
+                HumanMessage(content=user_input)
+            ]
+        })
+
+        # Save updated state
+        CHAT_STATES[session_id] = state
+
+        # Extract latest AI message
+        ai_reply = ""
+
+        if state.get("messages"):
+            last_msg = state["messages"][-1]
+            ai_reply = getattr(last_msg, "content", "")
+            if state.get("cds_code"):
+                ai_reply = re.sub(
+                    r"```[\w]*[\s\S]*?```",
+                    "",
+                    ai_reply,
+                    flags=re.MULTILINE
+                )
+
+                ai_reply = re.sub(
+                    r"(Revised CDS:|Generated CDS:)",
+                    "",
+                    ai_reply,
+                    flags=re.IGNORECASE
+                ).strip()
+
+        collected = state.get("collected_fields", {})
+
+        response_data = {
+            "status": "success",
+            "reply": ai_reply,
+            "type": "rule_result" if state.get("cds_code") else "info",
+            "module": collected.get("module", "FI"),
+            "riskScore": collected.get("risk_score", 75),
+            "cdsCode": state.get("cds_code"),
+            "threshold": collected.get("amount_threshold", 50000),
+            "timeDiff": collected.get("days_difference", 7),
+        }
+
+        if state.get("session_ended") or state.get("cds_delivered"):
+            CHAT_STATES.pop(session_id, None)
+
+        return JsonResponse(response_data)
+
+    except Exception as e:
+        import traceback
+
+        return JsonResponse({
+            "status": "error",
+            "message": str(e),
+            "trace": traceback.format_exc()
+        }, status=500)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def apply_rule_to_sap(request):
+    """
+    Apply the generated fraud detection rule to SAP system
+    Takes the CDS code and applies it to SAP
+    """
+    try:
+        body = json.loads(request.body)
+        cds_code = body.get('cds_code')
+        rule_name = body.get('rule_name', 'FraudDetectionRule')
+
+        if not cds_code:
+            return JsonResponse({
+                "status": "error",
+                "message": "cds_code parameter is required"
+            }, status=400)
+
+        client = SAPClient()
+
+        # SAP endpoint to create/deploy a rule (adjust based on your SAP system)
+        # This typically would be an OData endpoint for rule management
+        endpoint = f"/sap/opu/odata4/iwngw/fraud_rules/default/fraud_rules_srv/0001/Rules"
+        
+        payload = {
+            "RuleName": rule_name,
+            "RuleDefinition": cds_code,
+            "Status": "ACTIVE",
+            "CreatedDate": time.strftime('%Y-%m-%dT%H:%M:%SZ')
+        }
+
+        result = client.post(endpoint, payload)
+
+        return JsonResponse({
+            "status": "success",
+            "message": f"Rule '{rule_name}' applied to SAP successfully",
+            "rule_id": result.get("RuleID"),
+            "sap_response": result
+        })
+
+    except Exception as e:
+        return JsonResponse({
+            "status": "error",
+            "message": f"Failed to apply rule to SAP: {str(e)}"
+        }, status=500)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def execute_rule_on_sap_data(request):
+    """
+    Execute the fraud detection rule on SAP data
+    Query SAP with the applied rule and get filtered results
+    """
+    try:
+        body = json.loads(request.body)
+        rule_id = body.get('rule_id')
+        entity_type = body.get('entity_type', 'Transactions')  # What to scan
+        filters = body.get('filters', {})
+
+        if not rule_id:
+            return JsonResponse({
+                "status": "error",
+                "message": "rule_id parameter is required"
+            }, status=400)
+
+        client = SAPClient()
+
+        # Query SAP for data matching the rule
+        endpoint = f"/sap/opu/odata4/iwngw/analytics/default/analytics_srv/0001/{entity_type}"
+        
+        query_params = {
+            "RuleID": rule_id,
+            "$filter": "IsFraud eq true",  # Filter by fraud detection rule
+            "$select": "TransactionID,Amount,Timestamp,CustomerID,Location,IsFraud"
+        }
+        
+        # Add custom filters if provided
+        if filters:
+            for key, value in filters.items():
+                query_params[key] = value
+
+        result = client.get(endpoint, query_params)
+
+        return JsonResponse({
+            "status": "success",
+            "message": f"Rule executed on SAP data",
+            "rule_id": rule_id,
+            "suspicious_transactions": result.get("d", {}).get("results", []),
+            "transaction_count": len(result.get("d", {}).get("results", []))
+        })
+
+    except Exception as e:
+        return JsonResponse({
+            "status": "error",
+            "message": f"Failed to execute rule on SAP data: {str(e)}"
+        }, status=500)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def complete_fraud_detection_flow(request):
+    """
+    Complete end-to-end flow:
+    1. Generate rule from user input
+    2. Apply rule to SAP
+    3. Execute rule on SAP data
+    4. Return results
+    """
+    try:
+        body = json.loads(request.body)
+        user_input = body.get('user_input')
+
+        if not user_input:
+            return JsonResponse({
+                "status": "error",
+                "message": "user_input parameter is required"
+            }, status=400)
+
+        # Step 1: Generate fraud detection rule using AI Agent
+        _reload_rule_agent_modules()
+        from agent.graph import process_rule_request
+
+        rule_result = process_rule_request(user_input)
+
+        if rule_result.get("status") == "error":
+            return JsonResponse(rule_result, status=500)
+
+        cds_code = rule_result.get("cds_code")
+        rule_name = rule_result.get("intent", "FraudRule")
+
+        # Step 2: Apply rule to SAP
+        client = SAPClient()
+        
+        try:
+            endpoint = "/sap/opu/odata4/iwngw/fraud_rules/default/fraud_rules_srv/0001/Rules"
+            payload = {
+                "RuleName": rule_name,
+                "RuleDefinition": cds_code,
+                "Status": "ACTIVE"
+            }
+            sap_rule_response = client.post(endpoint, payload)
+            rule_id = sap_rule_response.get("RuleID", "RULE_001")
+        except Exception as e:
+            rule_id = "RULE_FALLBACK"
+            sap_rule_response = {"error": str(e)}
+
+        # Step 3: Execute rule on SAP data
+        try:
+            endpoint = "/sap/opu/odata4/iwngw/analytics/default/analytics_srv/0001/Transactions"
+            query_params = {
+                "RuleID": rule_id,
+                "$filter": "IsFraud eq true",
+                "$select": "TransactionID,Amount,Timestamp,CustomerID,Location"
+            }
+            sap_query_result = client.get(endpoint, query_params)
+            transactions = sap_query_result.get("d", {}).get("results", [])
+        except Exception as e:
+            transactions = []
+            sap_query_result = {"error": str(e)}
+
+        # Step 4: Return complete response
+        return JsonResponse({
+            "status": "success",
+            "message": "Complete fraud detection flow executed",
+            "workflow": {
+                "step_1_rule_generation": {
+                    "intent": rule_result.get("intent"),
+                    "generated_cds_code": cds_code[:200] + "..." if cds_code else None,
+                    "approved": rule_result.get("approved")
+                },
+                "step_2_apply_to_sap": {
+                    "rule_id": rule_id,
+                    "rule_name": rule_name,
+                    "sap_response": sap_rule_response
+                },
+                "step_3_execute_on_data": {
+                    "transactions_found": len(transactions),
+                    "transactions": transactions[:10]  # Show first 10
+                },
+                "step_4_summary": {
+                    "total_suspicious": len(transactions),
+                    "rule_status": "ACTIVE"
+                }
+            }
+        })
+
+    except Exception as e:
+        import traceback
+        return JsonResponse({
+            "status": "error",
+            "message": str(e),
+            "trace": traceback.format_exc()[:500]
+        }, status=500)
+
+
+
+
+def parse_sap_date(date_str):
+    """Convert SAP /Date(XXXXXXXXXX)/ to Python datetime"""
+    if not date_str:
+        return None
+    match = re.search(r'\d+', date_str)
+    if match:
+        timestamp = int(match.group()) / 1000
+        return datetime.fromtimestamp(timestamp)
+    return None
+
+
+@csrf_exempt
+@require_http_methods(["GET"])
+def get_detected_anomalies(request):
+    """
+    Fetch detected duplicate invoices from SAP OData endpoint and STORE them in database.
+    
+    ⚠️ IMPORTANT: This endpoint performs TWO operations:
+    1. Fetches data from SAP OData endpoint
+    2. AUTOMATICALLY STORES/UPDATES all records in the DetectedAnomaly database table
+    3. Returns the stored records
+    
+    Database Storage:
+    - Table: sap_detectedanomaly
+    - Uses get_or_create() pattern: creates new records or updates existing ones
+    - Records are searchable via the /sap/anomalies/list/ endpoint
+    
+    Endpoint: /sap/opu/odata/sap/Z_CDS_VBCHG_ALL_CDS/Z_CDS_VBCHG_ALL
+    
+    SAP OData Response Format:
+    {
+        "d": {
+            "results": [
+                {
+                    "OriginalInvoiceDoc": "5105601026",
+                    "DuplicateInvoiceDoc": "5105601063",
+                    "Vendor": "201741",
+                    "Amount": "220.00",
+                    "Currency": "INR",
+                    "CompanyCode": "GTC1",
+                    "FiscalYear": "2026",
+                    "OriginalDocumentDate": "/Date(1775779200000)/",
+                    "DuplicateDocumentDate": "/Date(1776729600000)/",
+                    "OriginalStatus": "5",
+                    "DuplicateStatus": "5",
+                    ...
+                }
+            ]
+        }
+    }
+    
+    Query Parameters:
+    - rule_id: Associated Rule ID (optional)
+    - sim_id: Associated Simulation ID (optional)
+    - limit: Max records to fetch (1-1000, default 100)
+    
+    Returns: DetectedAnomaly records with risk scoring
+    """
+    try:
+        # Query params
+        rule_id = request.GET.get('rule_id', '').strip() or None
+        sim_id = request.GET.get('sim_id', '').strip() or None
+
+        try:
+            limit = int(request.GET.get('limit', 100))
+            limit = min(max(limit, 1), 1000)
+        except:
+            limit = 100
+
+        client = SAPClient()
+
+        ODATA_ENDPOINT = "/sap/opu/odata/sap/Z_CDS_VBCHG_ALL_CDS/Z_CDS_VBCHG_ALL"
+
+        odata_params = {
+            '$format': 'json',
+            '$top': limit
+        }
+
+        odata_results = client.get(ODATA_ENDPOINT, params=odata_params)
+        odata_records = odata_results.get('d', {}).get('results', [])
+
+        created_count = 0
+        skipped_count = 0
+        error_count = 0
+        anomalies_data = []
+        debug_info = []
+
+        # Optional relations
+        rule = None
+        if rule_id:
+            try:
+                rule = Rule.objects.get(id=rule_id)
+            except Rule.DoesNotExist:
+                pass
+
+        simulation = None
+        if sim_id:
+            try:
+                simulation = RuleSimulation.objects.get(sim_id=sim_id)
+            except RuleSimulation.DoesNotExist:
+                pass
+
+        for record in odata_records:
+            try:
+                # ✅ Correct field mapping
+                original_invoice = record.get('OriginalInvoiceDoc')
+                duplicate_invoice = record.get('DuplicateInvoiceDoc')
+
+                if not original_invoice or not duplicate_invoice:
+                    debug_info.append(f"Skipped: Missing invoices - Orig={original_invoice}, Dup={duplicate_invoice}")
+                    skipped_count += 1
+                    continue
+
+                vendor = record.get('Vendor', '')
+                company_code = record.get('CompanyCode', '')
+                fiscal_year = record.get('FiscalYear', '')
+
+                # ✅ Amount handling
+                try:
+                    amount = float(record.get('Amount') or 0)
+                except Exception as e:
+                    debug_info.append(f"Amount conversion error for {original_invoice}: {str(e)}")
+                    amount = 0
+
+                currency = record.get('Currency', 'INR')
+
+                # ✅ Risk logic
+                change_type = "DUPLICATE_INVOICE"
+                try:
+                    risk_score = calculate_duplicate_invoice_risk(
+                        amount=amount,
+                        vendor=vendor,
+                        original_doc=original_invoice,
+                        duplicate_doc=duplicate_invoice,
+                        original_status=record.get('OriginalStatus'),
+                        duplicate_status=record.get('DuplicateStatus'),
+                        original_date=record.get('OriginalDocumentDate'),
+                        duplicate_date=record.get('DuplicateDocumentDate'),
+                        record=record
+                    )
+                except Exception as e:
+                    debug_info.append(f"Risk calculation error for {original_invoice}: {str(e)}")
+                    risk_score = 50
+                
+                risk_level = (
+                    'CRITICAL' if risk_score >= 90 else
+                    'HIGH' if risk_score >= 75 else
+                    'MEDIUM' if risk_score >= 50 else
+                    'LOW'
+                )
+
+                # ✅ Dates
+                detected_at = parse_sap_date(record.get('DuplicateCreationDate')) or datetime.now()
+
+                # ✅ Use get_or_create with invoice pair as unique identifier
+                # Sequential case_id (C-0001, C-0002, etc) will be auto-generated by model's save() method
+                anomaly, created = DetectedAnomaly.objects.get_or_create(
+                    original_invoice_doc=original_invoice,
+                    duplicate_invoice_doc=duplicate_invoice,
+                    defaults={
+                        'case_id': '',  # Will be auto-generated as C-{pk:04d}
+                        'transaction_id': f"TXN-{original_invoice}-{duplicate_invoice}",
+                        'document_id': original_invoice,
+                        'vendor_name': vendor or 'Unknown',
+                        'vendor_code': vendor,
+                        'amount': amount,
+                        'currency': currency,
+                        'risk_score': risk_score,
+                        'risk_level': risk_level,
+                        'sap_module': "FI",  # Finance (since invoice)
+                        'rule': rule,
+                        'simulation': simulation,
+                        'detected_at': detected_at,
+                        'odata_source': record
+                    }
+                )
+                
+                # If already exists, update it with latest data
+                if not created:
+                    anomaly.transaction_id = f"TXN-{original_invoice}-{duplicate_invoice}"
+                    anomaly.document_id = original_invoice
+                    anomaly.vendor_name = vendor or 'Unknown'
+                    anomaly.vendor_code = vendor
+                    anomaly.amount = amount
+                    anomaly.currency = currency
+                    anomaly.risk_score = risk_score
+                    anomaly.risk_level = risk_level
+                    anomaly.sap_module = "FI"
+                    anomaly.rule = rule
+                    anomaly.simulation = simulation
+                    anomaly.detected_at = detected_at
+                    anomaly.odata_source = record
+                    anomaly.updated_at = datetime.now()
+                    anomaly.save()
+                    debug_info.append(f"Updated: {anomaly.case_id}")
+                else:
+                    debug_info.append(f"Created: {anomaly.case_id}")
+
+                anomalies_data.append(anomaly.to_dict())
+                created_count += 1
+
+            except Exception as e:
+                error_count += 1
+                error_msg = f"Error creating record for {record.get('OriginalInvoiceDoc')}-{record.get('DuplicateInvoiceDoc')}: {str(e)}"
+                debug_info.append(error_msg)
+                print(error_msg)
+                import traceback
+                traceback.print_exc()
+
+        return JsonResponse({
+            "status": "success",
+            "message": f"Fetched and stored {created_count} anomalies from SAP OData to database",
+            "count": created_count,
+            "anomalies": anomalies_data,
+            "total_records": len(odata_records),
+            "skipped": skipped_count,
+            "errors": error_count,
+            "storage_status": {
+                "stored_in_database": True,
+                "table": "sap_detectedanomaly",
+                "created_new": len([d for d in debug_info if d.startswith("Created:")]),
+                "updated_existing": len([d for d in debug_info if d.startswith("Updated:")]),
+                "total_processed": created_count
+            },
+            "debug": debug_info if created_count == 0 else []  # Include debug info only if nothing was created
+        })
+
+    except requests.exceptions.RequestException as e:
+        return JsonResponse({
+            "status": "error",
+            "message": str(e),
+            "type": "sap_connection_error"
+        }, status=503)
+
+    except Exception as e:
+        import traceback
+        return JsonResponse({
+            "status": "error",
+            "message": str(e),
+            "trace": traceback.format_exc()[:500]
+        }, status=500)
+
+
+        
+def calculate_risk_score(amount, change_type, record):
+    """
+    Calculate risk score for an anomaly based on heuristics
+    """
+    risk_score = 50  # Base score
+    
+    # Amount-based scoring
+    if amount > 500000:
+        risk_score += 30  # Large amounts are suspicious
+    elif amount > 250000:
+        risk_score += 20
+    elif amount > 100000:
+        risk_score += 10
+    
+    # Change type scoring
+    if change_type in ['Amount', 'Vendor', 'PaymentTerms']:
+        risk_score += 15  # Critical fields
+    
+    # Unusual time-based scoring
+    changed_time = record.get('ChangedOn', '')
+    if 'T23' in changed_time or 'T22' in changed_time or 'T00' in changed_time or 'T01' in changed_time:
+        risk_score += 10  # Off-hours changes
+    
+    # Frequency of changes
+    num_changes = int(record.get('ChangeCount', 1))
+    if num_changes > 5:
+        risk_score += 20
+    elif num_changes > 3:
+        risk_score += 10
+    
+    # Cap at 100
+    return min(risk_score, 100)
+
+
+def calculate_duplicate_invoice_risk(amount, vendor, original_doc, duplicate_doc, 
+                                     original_status, duplicate_status, 
+                                     original_date, duplicate_date, record):
+    """
+    Calculate risk score specifically for duplicate invoices detected via SAP OData
+    
+    Factors:
+    - High amount duplicates (fraud indicator)
+    - Same vendor (collusion potential)
+    - Similar/same dates (accidental duplicate vs intentional)
+    - Invoice status (both paid = high risk)
+    - Time gap between duplicates
+    """
+    risk_score = 50  # Base score for detected duplicate
+    
+    # Amount-based scoring (higher amounts = higher risk)
+    try:
+        amount_val = float(amount) if amount else 0
+        if amount_val >= 10000:  # Large amount
+            risk_score += 35
+        elif amount_val >= 5000:
+            risk_score += 25
+        elif amount_val >= 1000:
+            risk_score += 15
+        else:
+            risk_score += 5
+    except:
+        pass
+    
+    # Status-based scoring
+    # Status '5' typically means "Open/Not Paid" in SAP
+    if original_status == '5' and duplicate_status == '5':
+        risk_score += 10  # Both unpaid - both will be processed
+    elif str(original_status) != str(duplicate_status):
+        risk_score += 5   # One paid, one not - partial fraud
+    else:
+        risk_score += 20  # Both same status - intentional duplicate
+    
+    # Date similarity scoring
+    try:
+        original_ts = parse_sap_date(original_date).timestamp() if parse_sap_date(original_date) else 0
+        duplicate_ts = parse_sap_date(duplicate_date).timestamp() if parse_sap_date(duplicate_date) else 0
+        
+        time_diff_days = abs(original_ts - duplicate_ts) / (24 * 3600) if original_ts and duplicate_ts else 0
+        
+        if time_diff_days == 0:
+            risk_score += 20  # Same day - likely intentional
+        elif time_diff_days <= 1:
+            risk_score += 15  # Next day - suspicious
+        elif time_diff_days <= 7:
+            risk_score += 10  # Same week
+        else:
+            risk_score += 5   # Different week - could be accidental
+    except:
+        pass
+    
+    # Vendor tracking (same vendor = higher risk if duplicates)
+    if vendor:
+        risk_score += 5  # Vendor field populated = deliberate entry
+    
+    # Cap at 100
+    return min(risk_score, 100)
+
+
+@csrf_exempt
+@require_http_methods(["GET"])
+def list_detected_anomalies(request):
+    """
+    Retrieve stored detected anomalies from the database table.
+    These are anomalies that were previously fetched from SAP OData and stored.
+    
+    Query Parameters:
+    - rule_id: Filter by associated Rule ID (optional)
+    - sim_id: Filter by associated Simulation ID (optional)
+    - limit: Max records to return (1-1000, default 100)
+    - offset: Number of records to skip (default 0)
+    - risk_level: Filter by risk level (LOW, MEDIUM, HIGH, CRITICAL) (optional)
+    
+    Returns: Stored DetectedAnomaly records from database
+    """
+    try:
+        # Query params
+        rule_id = request.GET.get('rule_id', '').strip() or None
+        sim_id = request.GET.get('sim_id', '').strip() or None
+        risk_level = request.GET.get('risk_level', '').strip() or None
+        
+        try:
+            limit = int(request.GET.get('limit', 100))
+            limit = min(max(limit, 1), 1000)
+        except:
+            limit = 100
+        
+        try:
+            offset = int(request.GET.get('offset', 0))
+            offset = max(offset, 0)
+        except:
+            offset = 0
+        
+        # Build query filter
+        filters = {}
+        if rule_id:
+            try:
+                filters['rule_id'] = int(rule_id)
+            except:
+                pass
+        if sim_id:
+            try:
+                filters['simulation_id'] = int(sim_id)
+            except:
+                pass
+        if risk_level and risk_level in ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL']:
+            filters['risk_level'] = risk_level
+        
+        # Query database
+        query = DetectedAnomaly.objects.filter(**filters).order_by('-detected_at')
+        total_count = query.count()
+        
+        # Apply pagination
+        anomalies = query[offset:offset + limit]
+        
+        # Convert to dict
+        anomalies_data = []
+        for a in anomalies:
+            try:
+                anomalies_data.append(a.to_dict())
+            except:
+                anomalies_data.append({
+                    'caseId': a.case_id,
+                    'transactionId': a.transaction_id,
+                    'documentId': a.document_id,
+                    'vendorName': a.vendor_name,
+                    'vendorCode': a.vendor_code,
+                    'amount': float(a.amount),
+                    'currency': a.currency,
+                    'riskScore': a.risk_score,
+                    'riskLevel': a.risk_level,
+                    'sapModule': a.sap_module,
+                    'detectedAt': a.detected_at.isoformat() if a.detected_at else None,
+                    'createdAt': a.created_at.isoformat() if a.created_at else None,
+                })
+        
+        return JsonResponse({
+            "status": "success",
+            # "message": f"Retrieved {len(anomalies_data)} stored anomalies from database",
+            "data": anomalies_data,
+            "count": len(anomalies_data),
+            "anomalies": anomalies_data,
+            "total_count": total_count,
+            "offset": offset,
+            "limit": limit,
+            "has_more": (offset + limit) < total_count
+        })
+    
+    except Exception as e:
+        import traceback
+        return JsonResponse({
+            "status": "error",
+            "message": str(e),
+            "trace": traceback.format_exc()[:500]
+        }, status=500)
+
+@csrf_exempt
+@require_http_methods(["GET"])
+def case_detail(request, case_id):
+    """Return a single case detail by case_id."""
+    try:
+        anomaly = DetectedAnomaly.objects.get(case_id=case_id)
+        return JsonResponse({
+            "status": "success",
+            "data": anomaly.to_dict(),
+        })
+    except DetectedAnomaly.DoesNotExist:
+        return JsonResponse({
+            "status": "error",
+            "message": f"Case '{case_id}' not found"
+        }, status=404)
+    except Exception as e:
+        return JsonResponse({
+            "status": "error",
+            "message": str(e)
+        }, status=500)

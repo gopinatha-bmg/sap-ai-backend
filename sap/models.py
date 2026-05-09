@@ -1,0 +1,394 @@
+from django.db import models
+from django.utils import timezone
+
+
+class Rule(models.Model):
+    """Enhanced fraud detection rules for SAP with full lifecycle management"""
+    STATUS_CHOICES = [
+        ('DRAFT', 'Draft'),
+        ('SIMULATION', 'Simulation'),
+        ('ACTIVE', 'Active'),
+        ('DEPLOYED', 'Deployed'),
+        ('ARCHIVED', 'Archived'),
+    ]
+    
+    RISK_CHOICES = [
+        ('LOW', 'Low'),
+        ('MEDIUM', 'Medium'),
+        ('HIGH', 'High'),
+        ('CRITICAL', 'Critical'),
+    ]
+    
+    MODULE_CHOICES = [
+        ('FI', 'Financial Accounting'),
+        ('CO', 'Controlling'),
+        ('MM', 'Materials Management'),
+        ('SD', 'Sales & Distribution'),
+        ('HR', 'Human Resources'),
+        ('PM', 'Plant Maintenance'),
+        ('PP', 'Production Planning'),
+    ]
+    
+    # Core fields
+    id = models.CharField(max_length=100, primary_key=True)
+    name = models.CharField(max_length=255)
+    description = models.TextField(blank=True, null=True)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='DRAFT')
+    lifecycle = models.CharField(max_length=20, choices=STATUS_CHOICES, default='DRAFT')
+    
+    # Rule configuration
+    module = models.CharField(max_length=10, choices=MODULE_CHOICES, default='FI')
+    risk = models.CharField(max_length=20, choices=RISK_CHOICES, default='MEDIUM')
+    version = models.CharField(max_length=50, default='1.0.0')
+    origin = models.CharField(max_length=100, blank=True, null=True)  # 'AI Architect', 'System', etc
+    
+    # Thresholds stored as JSON
+    thresholds = models.JSONField(default=dict, help_text='Contains: amountThreshold, frequencyLimit, timeWindow, varianceThreshold')
+    
+    # CDS/SAP code
+    cds_code = models.TextField(blank=True, null=True)
+    
+    # Metadata
+    created_date = models.DateTimeField(auto_now_add=True)
+    updated_date = models.DateTimeField(auto_now=True)
+    created_by = models.CharField(max_length=255, default='System')
+    
+    # Deployment tracking
+    deployed_env = models.CharField(max_length=100, blank=True, null=True)  # 'QA', 'DEV', 'PROD'
+    activated_at = models.DateTimeField(null=True, blank=True)
+    
+    # For backward compatibility with existing code
+    rule_name = models.CharField(max_length=255, blank=True, null=True)  # Alias for name
+    rule_definition = models.TextField(blank=True, null=True)  # Alias for cds_code
+    rule_id = models.CharField(max_length=100, unique=True, null=True, blank=True)  # SAP-assigned ID
+    
+    class Meta:
+        ordering = ['-created_date']
+        indexes = [
+            models.Index(fields=['status', '-created_date']),
+            models.Index(fields=['module']),
+        ]
+        verbose_name = 'Fraud Detection Rule'
+        verbose_name_plural = 'Fraud Detection Rules'
+
+    def save(self, *args, **kwargs):
+        # Sync rule_name with name for backward compatibility
+        if not self.rule_name:
+            self.rule_name = self.name
+        if not self.rule_definition:
+            self.rule_definition = self.cds_code or ''
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.name} ({self.status}) - {self.module}"
+    
+    def to_dict(self):
+        """Serialize to frontend-compatible format"""
+        return {
+            'id': self.id,
+            'name': self.name,
+            'description': self.description,
+            'status': self.status,
+            'lifecycle': self.lifecycle,
+            'module': self.module,
+            'risk': self.risk,
+            'version': self.version,
+            'origin': self.origin,
+            'thresholds': self.thresholds,
+            'cdsCode': self.cds_code,
+            'createdDate': self.created_date.isoformat(),
+            'createdBy': self.created_by,
+            'deployedEnv': self.deployed_env,
+            'activatedAt': self.activated_at.isoformat() if self.activated_at else None,
+            'simulationHistory': list(self.simulations.values()),  # Related simulations
+        }
+
+
+# Keep old model name as alias for backward compatibility
+class FraudDetectionRule(Rule):
+    """Backward compatibility alias for Rule model"""
+    class Meta:
+        proxy = True
+
+
+class RuleSimulation(models.Model):
+    """Tracks simulation results for rules"""
+    rule = models.ForeignKey(Rule, on_delete=models.CASCADE, related_name='simulations')
+    sim_id = models.CharField(max_length=100, unique=True)
+    environment = models.CharField(max_length=50)  # 'QA', 'DEV', 'PROD'
+    mode = models.CharField(max_length=20, default='test')  # 'test' or 'live'
+    run_at = models.DateTimeField(auto_now_add=True)
+    
+    # Simulation results
+    transactions_scanned = models.IntegerField(default=0)
+    false_positive_rate = models.FloatField(default=0.0)
+    performance = models.CharField(max_length=100, default='< 90ms')
+    anomalies_detected = models.IntegerField(default=0)
+    
+    # Date range for simulation (if applicable)
+    date_from = models.DateField(null=True, blank=True)
+    date_to = models.DateField(null=True, blank=True)
+    
+    class Meta:
+        ordering = ['-run_at']
+    
+    def to_dict(self):
+        """Serialize to frontend-compatible format"""
+        return {
+            'simId': self.sim_id,
+            'ruleId': self.rule.id,
+            'environment': self.environment,
+            'mode': self.mode,
+            'runAt': self.run_at.isoformat(),
+            'transactionsScanned': self.transactions_scanned,
+            'falsePositiveRate': self.false_positive_rate,
+            'performance': self.performance,
+            'anomaliesDetected': self.anomalies_detected,
+            'dateRange': {
+                'from': self.date_from.isoformat() if self.date_from else '',
+                'to': self.date_to.isoformat() if self.date_to else '',
+            }
+        }
+    
+    def __str__(self):
+        return f"Simulation {self.sim_id} for {self.rule.name} ({self.environment})"
+
+
+class Transaction(models.Model):
+    """Stores SAP transaction data"""
+    transaction_id = models.CharField(max_length=100, unique=True)
+    amount = models.DecimalField(max_digits=15, decimal_places=2)
+    timestamp = models.DateTimeField()
+    customer_id = models.CharField(max_length=100)
+    location = models.CharField(max_length=255)
+    is_fraud = models.BooleanField(default=False)
+    detected_by_rule = models.ForeignKey(
+        Rule,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='transactions'
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-timestamp']
+        indexes = [
+            models.Index(fields=['is_fraud', '-timestamp']),
+            models.Index(fields=['customer_id']),
+        ]
+
+    def __str__(self):
+        return f"Transaction {self.transaction_id} - ${self.amount}"
+
+
+class MonitoringSession(models.Model):
+    """Tracks real-time monitoring sessions"""
+    started_at = models.DateTimeField(auto_now_add=True)
+    stopped_at = models.DateTimeField(null=True, blank=True)
+    poll_interval = models.IntegerField(default=5)  # in seconds
+    is_running = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ['-started_at']
+
+    def __str__(self):
+        status = "Running" if self.is_running else "Stopped"
+        return f"Monitoring Session ({status}) - Started: {self.started_at}"
+
+
+class RuleExecution(models.Model):
+    """Tracks when rules are executed on SAP data"""
+    STATUS_CHOICES = [
+        ('SUCCESS', 'Success'),
+        ('FAILED', 'Failed'),
+        ('PARTIAL', 'Partial'),
+    ]
+
+    rule = models.ForeignKey(
+        Rule,
+        on_delete=models.CASCADE,
+        related_name='executions'
+    )
+    executed_at = models.DateTimeField(auto_now_add=True)
+    total_transactions_scanned = models.IntegerField(default=0)
+    suspicious_transactions_count = models.IntegerField(default=0)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='SUCCESS')
+    error_message = models.TextField(blank=True, null=True)
+
+    class Meta:
+        ordering = ['-executed_at']
+
+    def __str__(self):
+        return f"Execution of {self.rule.rule_name} - {self.executed_at}"
+
+
+class Alert(models.Model):
+    """Fraud alerts/suspicious transactions"""
+    SEVERITY_CHOICES = [
+        ('LOW', 'Low'),
+        ('MEDIUM', 'Medium'),
+        ('HIGH', 'High'),
+        ('CRITICAL', 'Critical'),
+    ]
+
+    rule = models.ForeignKey(
+        Rule,
+        on_delete=models.CASCADE,
+        related_name='alerts'
+    )
+    transaction = models.ForeignKey(
+        Transaction,
+        on_delete=models.CASCADE,
+        related_name='alerts'
+    )
+    severity = models.CharField(max_length=20, choices=SEVERITY_CHOICES, default='MEDIUM')
+    created_at = models.DateTimeField(auto_now_add=True)
+    acknowledged = models.BooleanField(default=False)
+    acknowledged_at = models.DateTimeField(null=True, blank=True)
+    acknowledged_by = models.CharField(max_length=255, blank=True, null=True)
+    notes = models.TextField(blank=True, null=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['acknowledged', '-created_at']),
+        ]
+
+    def __str__(self):
+        return f"Alert for Transaction {self.transaction.transaction_id} - {self.severity}"
+
+
+class DetectedAnomaly(models.Model):
+    """
+    Stores anomalies/fraud cases detected from SAP OData endpoint.
+    Represents detected changes in sales orders (VBCHG data).
+    """
+    RISK_LEVEL_CHOICES = [
+        ('LOW', 'Low'),
+        ('MEDIUM', 'Medium'),
+        ('HIGH', 'High'),
+        ('CRITICAL', 'Critical'),
+    ]
+    
+    MODULE_CHOICES = [
+        ('FI', 'Financial Accounting'),
+        ('CO', 'Controlling'),
+        ('MM', 'Materials Management'),
+        ('SD', 'Sales & Distribution'),
+        ('HR', 'Human Resources'),
+        ('PM', 'Plant Maintenance'),
+        ('PP', 'Production Planning'),
+    ]
+    
+    # Anomaly identifiers
+    case_id = models.CharField(max_length=100, blank=True, default='')  # C-0001, C-0002, etc (auto-generated)
+    transaction_id = models.CharField(max_length=100)  # TXN-1777279380164-000001
+    document_id = models.CharField(max_length=100)  # DOC3946335
+    
+    # Store original invoice references for unique identification
+    original_invoice_doc = models.CharField(max_length=100, blank=True)
+    duplicate_invoice_doc = models.CharField(max_length=100, blank=True)
+    
+    # Vendor/Supplier information
+    vendor_name = models.CharField(max_length=255)
+    vendor_code = models.CharField(max_length=50)
+    
+    # Financial details
+    amount = models.DecimalField(max_digits=15, decimal_places=2)
+    currency = models.CharField(max_length=3, default='USD')  # GBP, EUR, USD, etc.
+    
+    # Risk assessment
+    risk_score = models.IntegerField(help_text="Risk score 0-100")  # 89, 95, etc.
+    risk_level = models.CharField(max_length=20, choices=RISK_LEVEL_CHOICES, default='MEDIUM')
+    
+    # SAP Module
+    sap_module = models.CharField(max_length=10, choices=MODULE_CHOICES, default='SD')
+    
+    # Detection details
+    rule = models.ForeignKey(
+        Rule,
+        on_delete=models.CASCADE,
+        related_name='detected_anomalies',
+        null=True,
+        blank=True
+    )
+    simulation = models.ForeignKey(
+        RuleSimulation,
+        on_delete=models.CASCADE,
+        related_name='detected_anomalies',
+        null=True,
+        blank=True
+    )
+    
+    # OData source fields (store raw data if needed)
+    odata_source = models.JSONField(default=dict, blank=True, null=True)
+    
+    # Detection and timestamps
+    detected_at = models.DateTimeField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    
+    # Status tracking
+    reviewed = models.BooleanField(default=False)
+    reviewed_by = models.CharField(max_length=255, blank=True, null=True)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    notes = models.TextField(blank=True, null=True)
+    
+    class Meta:
+        ordering = ['-detected_at']
+        unique_together = [['original_invoice_doc', 'duplicate_invoice_doc']]  # Unique by invoice pair
+        indexes = [
+            models.Index(fields=['risk_score', '-detected_at']),
+            models.Index(fields=['vendor_code']),
+            models.Index(fields=['rule', '-detected_at']),
+            models.Index(fields=['original_invoice_doc', 'duplicate_invoice_doc']),
+        ]
+    
+    def save(self, *args, **kwargs):
+        """Auto-generate sequential case_id if not set"""
+        # Save first to get the pk if this is a new instance
+        is_new = self.pk is None
+
+        super().save(*args, **kwargs)
+
+        # Generate case_id AFTER first save
+        if is_new and (not self.case_id or self.case_id == ''):
+            self.case_id = f'C-{self.pk:04d}'
+            super().save(update_fields=['case_id'])
+    
+    # def __str__(self):
+    #     return f"{self.case_id} - {self.vendor_name} ({self.amount} {self.currency})"
+    #     verbose_name = 'Detected Anomaly'
+        # verbose_name_plural = 'Detected Anomalies'
+        # Allow duplicate case_id entries (remove unique constraint if any)
+        # unique_together fields removed to allow updates
+    
+    def __str__(self):
+        return f"{self.case_id} - {self.vendor_name} ({self.risk_score})"
+    
+    def to_dict(self):
+        """Serialize to frontend-compatible format"""
+        return {
+            'id': self.id,
+            'caseId': self.case_id,
+            'transactionId': self.transaction_id,
+            'document': self.document_id,
+            'vendor': self.vendor_name,
+            'vendorCode': self.vendor_code,
+            'amount': {
+                'value': float(self.amount),
+                'currency': self.currency,
+            },
+            'riskScore': self.risk_score,
+            'riskLevel': self.risk_level,
+            'sapModule': self.sap_module,
+            'detectedAt': self.detected_at.isoformat(),
+            'ruleId': self.rule.id if self.rule else None,
+            'simId': self.simulation.sim_id if self.simulation else None,
+            'reviewed': self.reviewed,
+            'reviewedBy': self.reviewed_by,
+            'reviewedAt': self.reviewed_at.isoformat() if self.reviewed_at else None,
+            'notes': self.notes,
+            "raw": self.odata_source
+        }
