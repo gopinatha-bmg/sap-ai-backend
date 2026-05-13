@@ -73,6 +73,7 @@ def rules_list(request):
         # POST: Create new rule
         else:
             body = json.loads(request.body)
+            print("DEBUG: POST /sap/rules/ body:", body)  # Debug log
             
             # Generate ID if not provided
             rule_id = body.get('id') or f"RULE-{uuid4().hex[:12].upper()}"
@@ -89,7 +90,10 @@ def rules_list(request):
                 version=body.get('version', '1.0.0'),
                 origin=body.get('origin', 'API'),
                 thresholds=body.get('thresholds', {}),
+                dynamic_parameters=body.get('dynamicParameters', {}),
                 cds_code=body.get('cdsCode', ''),
+                cds_baseinfo=body.get('cdsBaseinfo', ''),
+                cds_xml=body.get('cdsXml', ''),
                 created_by=body.get('createdBy', 'API'),
                 deployed_env=body.get('deployedEnv'),
             )
@@ -149,11 +153,17 @@ def rule_detail(request, rule_id):
                 rule.thresholds = body['thresholds']
             if 'cdsCode' in body:
                 rule.cds_code = body['cdsCode']
+            if 'cdsBaseinfo' in body:
+                rule.cds_baseinfo = body['cdsBaseinfo']
+            if 'cdsXml' in body:
+                rule.cds_xml = body['cdsXml']
             if 'deployedEnv' in body:
                 rule.deployed_env = body['deployedEnv']
             if 'activatedAt' in body and body['activatedAt']:
                 rule.activated_at = datetime.fromisoformat(body['activatedAt'].replace('Z', '+00:00'))
-            
+            if 'dynamicParameters' in body:
+                rule.dynamic_parameters = body['dynamicParameters']
+
             rule.save()
             
             rule_dict = rule.to_dict()
@@ -264,41 +274,369 @@ def activate_rule(request, rule_id):
         return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
 
 
+"""
+views.py
+Deploy CDS rules directly to GitHub using GitHub REST API.
+Designed for Render/Vercel/serverless environments.
+
+No local git repo.
+No git clone.
+No subprocess.
+No filesystem dependency.
+"""
+import os
+import json
+import base64
+import requests
+# =============================================================================
+# GitHub Configuration
+# Store these in Render Environment Variables
+# =============================================================================
+
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
+
+GITHUB_OWNER = os.getenv("GITHUB_OWNER")
+
+GITHUB_REPO = os.getenv("GITHUB_REPO")
+
+GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main")
+
+
+# =============================================================================
+# GitHub Helper Functions
+# =============================================================================
+
+def get_github_headers():
+    return {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json"
+    }
+
+
+def get_existing_file_sha(path):
+    """
+    Check whether file already exists in GitHub.
+    If exists -> return SHA.
+    Else -> return None.
+    """
+
+    url = (
+        f"https://api.github.com/repos/"
+        f"{GITHUB_OWNER}/{GITHUB_REPO}/contents/{path}"
+    )
+
+    response = requests.get(
+        url,
+        headers=get_github_headers()
+    )
+
+    if response.status_code == 200:
+        return response.json().get("sha")
+
+    return None
+
+
+def push_file_to_github(path, content, commit_message):
+    """
+    Create or update file in GitHub repo.
+    """
+
+    url = (
+        f"https://api.github.com/repos/"
+        f"{GITHUB_OWNER}/{GITHUB_REPO}/contents/{path}"
+    )
+
+    try:
+        encoded_content = base64.b64encode(
+            content.encode("utf-8")
+        ).decode("utf-8")
+    except Exception as e:
+        # Return a mock response with error
+        class MockResponse:
+            def __init__(self, error):
+                self.status_code = 500
+                self.content = b'{"error": "Encoding failed"}'
+                self._error = error
+            
+            def json(self):
+                return {"error": f"Content encoding failed: {self._error}"}
+        
+        return MockResponse(str(e))
+
+    payload = {
+        "message": commit_message,
+        "content": encoded_content,
+        "branch": GITHUB_BRANCH
+    }
+
+    # If file exists → include SHA
+    existing_sha = get_existing_file_sha(path)
+
+    if existing_sha:
+        payload["sha"] = existing_sha
+
+    response = requests.put(
+        url,
+        headers=get_github_headers(),
+        json=payload
+    )
+
+    return response
+
+
+# =============================================================================
+# Deploy Rule API
+# =============================================================================
+
 @csrf_exempt
 @require_http_methods(["POST"])
 def deploy_rule(request, rule_id):
     """
-    Deploy a rule to a specific SAP environment
-    """
-    try:
-        rule = Rule.objects.get(id=rule_id)
-    except Rule.DoesNotExist:
-        return JsonResponse({'status': 'error', 'message': 'Rule not found'}, status=404)
-    
-    try:
-        body = json.loads(request.body)
-        environment = body.get('environment', 'QA')
-        
-        rule.deployed_env = environment
-        rule.status = 'DEPLOYED'
-        rule.lifecycle = 'DEPLOYED'
-        rule.save()
-        
-        rule_dict = rule.to_dict()
-        sims = rule.simulations.all().order_by('-run_at')
-        rule_dict['simulationHistory'] = [sim.to_dict() for sim in sims]
-        
-        return JsonResponse({
-            'status': 'success',
-            'message': f'Rule deployed to {environment} successfully',
-            'data': rule_dict
-        })
-    
-    except json.JSONDecodeError:
-        return JsonResponse({'status': 'error', 'message': 'Invalid JSON'}, status=400)
-    except Exception as e:
-        return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
+    Deploy CDS rule to GitHub repository.
 
+    Flow:
+    1. Get CDS code from request
+    2. Build target file path
+    3. Push directly to GitHub API
+    4. GitHub auto-creates commit
+    5. Update DB status
+    """
+
+    try:
+
+        # ---------------------------------------------------------------------
+        # Validate Rule
+        # ---------------------------------------------------------------------
+
+        try:
+            rule = Rule.objects.get(id=rule_id)
+
+        except Rule.DoesNotExist:
+            return JsonResponse({
+                "status": "error",
+                "message": "Rule not found"
+            }, status=404)
+
+        # ---------------------------------------------------------------------
+        # Parse Request
+        # ---------------------------------------------------------------------
+
+        body = json.loads(request.body)
+
+        cds_code = body.get("cdsCode")
+        cds_baseinfo = body.get("cdsBaseinfo")
+        cds_xml = body.get("cdsXml")
+
+        view_name = body.get("viewName")
+
+        module = body.get("module", rule.module or "FI")
+
+        environment = body.get("environment", "QA")
+
+        # Debug logging
+        print(f"DEBUG: Deploy request - cdsCode: {bool(cds_code)}, cdsBaseinfo: {bool(cds_baseinfo)}, cdsXml: {bool(cds_xml)}")
+        if cds_baseinfo:
+            print(f"DEBUG: cdsBaseinfo length: {len(cds_baseinfo)}")
+        if cds_xml:
+            print(f"DEBUG: cdsXml length: {len(cds_xml)}")
+
+        # ---------------------------------------------------------------------
+        # Validations
+        # ---------------------------------------------------------------------
+
+        if not cds_code:
+            return JsonResponse({
+                "status": "error",
+                "message": "cdsCode is required"
+            }, status=400)
+
+        if not view_name:
+            return JsonResponse({
+                "status": "error",
+                "message": "viewName is required"
+            }, status=400)
+
+        if not GITHUB_TOKEN:
+            return JsonResponse({
+                "status": "error",
+                "message": "GITHUB_TOKEN not configured"
+            }, status=500)
+
+        # ---------------------------------------------------------------------
+        # Build GitHub File Paths
+        # ---------------------------------------------------------------------
+
+        base_path = f"src/z_{view_name}"
+        
+        files_to_deploy = [
+            {
+                "path": f"{base_path}.ddls.asddls",
+                "content": cds_code,
+                "name": "CDS Code"
+            }
+        ]
+        
+        # Add optional files if provided and not empty
+        if cds_baseinfo and cds_baseinfo.strip():
+            files_to_deploy.append({
+                "path": f"{base_path}.ddls.baseinfo",
+                "content": cds_baseinfo,
+                "name": "Baseinfo"
+            })
+        
+        if cds_xml and cds_xml.strip():
+            files_to_deploy.append({
+                "path": f"{base_path}.ddls.xml",
+                "content": cds_xml,
+                "name": "XML Definition"
+            })
+
+        # ---------------------------------------------------------------------
+        # Commit Message
+        # ---------------------------------------------------------------------
+
+        commit_message = (
+            f"Deploy CDS Rule: {view_name} [{module}] - {len(files_to_deploy)} files"
+        )
+
+        # ---------------------------------------------------------------------
+        # Push All Files To GitHub
+        # ---------------------------------------------------------------------
+
+        deployed_files = []
+        failed_files = []
+
+        for file_info in files_to_deploy:
+            try:
+                # Validate content can be encoded
+                if not isinstance(file_info["content"], str):
+                    failed_files.append({
+                        "file": file_info["name"],
+                        "path": file_info["path"],
+                        "error": "Content is not a string"
+                    })
+                    continue
+                
+                # Use unique commit message for each file
+                file_commit_message = (
+                    f"Deploy CDS Rule: {view_name} [{module}] - {file_info['name']} file"
+                )
+                
+                github_response = push_file_to_github(
+                    path=file_info["path"],
+                    content=file_info["content"],
+                    commit_message=file_commit_message
+                )
+
+                if github_response.status_code not in [200, 201]:
+                    failed_files.append({
+                        "file": file_info["name"],
+                        "path": file_info["path"],
+                        "error": github_response.json() if github_response.content else "No response content",
+                        "status_code": github_response.status_code
+                    })
+                else:
+                    github_data = github_response.json()
+                    deployed_files.append({
+                        "file": file_info["name"],
+                        "path": file_info["path"],
+                        "fileUrl": github_data.get("content", {}).get("html_url"),
+                        "downloadUrl": github_data.get("content", {}).get("download_url"),
+                        "commitSha": github_data.get("commit", {}).get("sha"),
+                    })
+            except Exception as e:
+                failed_files.append({
+                    "file": file_info["name"],
+                    "path": file_info["path"],
+                    "error": str(e)
+                })
+
+        # If any file failed to deploy
+        if failed_files and not deployed_files:
+            return JsonResponse({
+                "status": "error",
+                "message": "GitHub deployment failed for all files",
+                "failedFiles": failed_files
+            }, status=500)
+
+        # Extract details from first successfully deployed file
+        first_file = deployed_files[0] if deployed_files else {}
+        commit_sha = first_file.get("commitSha")
+        github_file_url = first_file.get("fileUrl")
+
+        # ---------------------------------------------------------------------
+        # Update DB
+        # ---------------------------------------------------------------------
+
+        rule.status = "DEPLOYED"
+
+        rule.lifecycle = "DEPLOYED"
+
+        rule.deployed_env = environment
+
+        # Optional fields if present in model
+
+        if hasattr(rule, "git_commit_hash"):
+            rule.git_commit_hash = commit_sha
+
+        if hasattr(rule, "github_file_url"):
+            rule.github_file_url = github_file_url
+
+        rule.save()
+
+        # ---------------------------------------------------------------------
+        # Final Response
+        # ---------------------------------------------------------------------
+
+        return JsonResponse({
+            "status": "success",
+            "message": (
+                f"Rule deployed successfully to GitHub [{environment}] - "
+                f"{len(deployed_files)} file(s) deployed"
+            ),
+            "data": {
+                "ruleId": rule.id,
+                "viewName": view_name,
+                "module": module,
+                "environment": environment,
+                "filesDeployed": len(deployed_files),
+                "filesAttempted": len(files_to_deploy),
+                "files": deployed_files,
+                "failedFiles": failed_files if failed_files else None,
+                "debug": {
+                    "cdsCodeProvided": bool(cds_code),
+                    "cdsBaseinfoProvided": bool(cds_baseinfo),
+                    "cdsXmlProvided": bool(cds_xml),
+                    "filesToDeploy": [f["name"] for f in files_to_deploy]
+                },
+
+                "github": {
+                    "repository": (
+                        f"{GITHUB_OWNER}/{GITHUB_REPO}"
+                    ),
+
+                    "branch": GITHUB_BRANCH,
+
+                    "commitSha": commit_sha,
+
+                    "deployedFiles": [f["path"] for f in deployed_files]
+                }
+            }
+        })
+
+    except json.JSONDecodeError:
+
+        return JsonResponse({
+            "status": "error",
+            "message": "Invalid JSON"
+        }, status=400)
+
+    except Exception as e:
+
+        return JsonResponse({
+            "status": "error",
+            "message": str(e)
+        }, status=500)
 
 @csrf_exempt
 @require_http_methods(["GET"])
@@ -341,5 +679,63 @@ def rule_statistics(request):
             }
         })
     
+    except Exception as e:
+        return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def generate_test_data(request):
+    """
+    Generate synthetic test data for a CDS view using the test data agent
+    """
+    try:
+        body = json.loads(request.body)
+        cds_source = body.get('cdsSource')
+        rule_context = body.get('ruleContext', '')
+
+        if not cds_source:
+            return JsonResponse({'status': 'error', 'message': 'cdsSource is required'}, status=400)
+
+        # Call the run.py script as subprocess
+        import subprocess
+        import os
+        
+        script_path = os.path.join(os.path.dirname(__file__), '..', '..', 'AI-Powered-Smart-Screener-agent', 'generate_test_data_agent', 'run.py')
+        
+        # Prepare command
+        cmd = [
+            'python', script_path,
+            '--cds-source', cds_source,
+            '--rule-context', rule_context,
+            '--output-format', 'json'
+        ]
+        
+        # Run the subprocess
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            cwd=os.path.dirname(script_path)
+        )
+        
+        if result.returncode != 0:
+            return JsonResponse({
+                'status': 'error', 
+                'message': f'Script execution failed: {result.stderr}'
+            }, status=500)
+        
+        # Parse the JSON output
+        try:
+            output_data = json.loads(result.stdout.strip())
+            return JsonResponse(output_data)
+        except json.JSONDecodeError:
+            return JsonResponse({
+                'status': 'error',
+                'message': 'Invalid JSON output from script'
+            }, status=500)
+
+    except json.JSONDecodeError:
+        return JsonResponse({'status': 'error', 'message': 'Invalid JSON'}, status=400)
     except Exception as e:
         return JsonResponse({'status': 'error', 'message': str(e)}, status=500)

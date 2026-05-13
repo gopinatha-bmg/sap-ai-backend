@@ -21,6 +21,100 @@ from langchain_core.messages import HumanMessage
 CHAT_STATES = {}
 
 
+def extract_code_block(text, language):
+    """
+    Extract code block from markdown by language identifier.
+    More robust version that handles various formats.
+    E.g., extract_code_block(text, 'json') -> returns content between ```json and ```
+    Returns None if not found.
+    """
+    if not text:
+        return None
+    
+    # More robust pattern that captures everything between ```language and the next ```
+    pattern = rf"```{language}[\s\S]*?```"
+    match = re.search(pattern, text, re.IGNORECASE)
+    if match:
+        content = match.group(0)
+        # Remove the opening ```language
+        content = re.sub(rf"```{language}", "", content, flags=re.IGNORECASE)
+        # Remove the closing ```
+        content = re.sub(r"```$", "", content)
+        return content.strip()
+    return None
+
+
+def parse_ai_response_artifacts(ai_reply):
+    """
+    Parse the AI response to extract structured artifacts:
+    - cdsCode: ABAP CDS view code (between ```abap)
+    - cdsBaseinfo: JSON baseinfo (between ```json)
+    - cdsXml: XML definition (between ```xml)
+    
+    Returns dict with extracted artifacts.
+    """
+    artifacts = {
+        "cdsCode": extract_code_block(ai_reply, "abap"),
+        "cdsBaseinfo": extract_code_block(ai_reply, "json"),
+        "cdsXml": extract_code_block(ai_reply, "xml"),
+    }
+    print("DEBUG: Extracted artifacts:", artifacts)  # Debug log
+    return artifacts
+
+
+def extract_cds_parameters_from_reply(ai_reply):
+    """
+    Extract CDS view parameters from the AI reply.
+    Looks for JSON block containing a 'PARAMETERS' key that defines the CDS view parameters.
+    
+    Expected format:
+    ```json
+    {
+        "PARAMETERS": {
+            "VIEW": "ZC_DuplicateVendorInvoice",
+            "LIST": [
+                {
+                    "name": "p_posting_date_from",
+                    "type": "abap.dats",
+                    "label": "Posting Date From"
+                },
+                ...
+            ]
+        }
+    }
+    ```
+    
+    Returns: dict with structured parameters, or None if not found.
+    """
+    if not ai_reply:
+        return None
+    
+    # Search for all ```json``` blocks in the reply
+    json_pattern = r"```json[\s\S]*?```"
+    matches = re.finditer(json_pattern, ai_reply, re.IGNORECASE)
+    
+    for match in matches:
+        content = match.group(0)
+        # Remove the markdown fence (opening and closing ```)
+        content = re.sub(r"```json", "", content, flags=re.IGNORECASE)
+        content = re.sub(r"```$", "", content)
+        content = content.strip()
+        
+        try:
+            parsed = json.loads(content)
+            # Check if this JSON has the PARAMETERS structure
+            if isinstance(parsed, dict) and "PARAMETERS" in parsed:
+                parameters = parsed.get("PARAMETERS")
+                print(f"DEBUG: Found CDS parameters - VIEW: {parameters.get('VIEW')}, "
+                      f"LIST items: {len(parameters.get('LIST', []))}")
+                return parameters
+        except (json.JSONDecodeError, ValueError) as e:
+            # Continue searching if JSON parsing fails
+            continue
+    
+    return None
+
+
 def _ensure_rule_agent_path():
     agent_path = None
 
@@ -278,11 +372,10 @@ def rule_agent_api(request):
             }
 
         # Invoke graph with previous state
+        messages = list(state.get("messages", [])) + [HumanMessage(content=user_input)]
         state = graph.invoke({
             **state,
-            "messages": [
-                HumanMessage(content=user_input)
-            ]
+            "messages": messages
         })
 
         # Save updated state
@@ -294,20 +387,19 @@ def rule_agent_api(request):
         if state.get("messages"):
             last_msg = state["messages"][-1]
             ai_reply = getattr(last_msg, "content", "")
-            if state.get("cds_code"):
-                ai_reply = re.sub(
-                    r"```[\w]*[\s\S]*?```",
-                    "",
-                    ai_reply,
-                    flags=re.MULTILINE
-                )
 
-                ai_reply = re.sub(
-                    r"(Revised CDS:|Generated CDS:)",
-                    "",
-                    ai_reply,
-                    flags=re.IGNORECASE
-                ).strip()
+        # Parse artifacts from AI response (cdsCode, cdsBaseinfo, cdsXml, dynamicParameters)
+        artifacts = parse_ai_response_artifacts(ai_reply)
+        dynamic_parameters = extract_cds_parameters_from_reply(ai_reply)
+        
+        # Debug logging
+        print(f"DEBUG: Artifacts extracted - cdsCode: {bool(artifacts.get('cdsCode'))}, cdsBaseinfo: {bool(artifacts.get('cdsBaseinfo'))}, cdsXml: {bool(artifacts.get('cdsXml'))}")
+        if artifacts.get('cdsBaseinfo'):
+            print(f"DEBUG: cdsBaseinfo length: {len(artifacts['cdsBaseinfo'])}")
+        if artifacts.get('cdsXml'):
+            print(f"DEBUG: cdsXml length: {len(artifacts['cdsXml'])}")
+        if dynamic_parameters:
+            print(f"DEBUG: Found dynamic_parameters with {len(dynamic_parameters.get('LIST', []))} parameters")
 
         collected = state.get("collected_fields", {})
 
@@ -317,7 +409,10 @@ def rule_agent_api(request):
             "type": "rule_result" if state.get("cds_code") else "info",
             "module": collected.get("module", "FI"),
             "riskScore": collected.get("risk_score", 75),
-            "cdsCode": state.get("cds_code"),
+            "cdsCode": artifacts.get("cdsCode") or state.get("cds_code"),
+            "cdsBaseinfo": artifacts.get("cdsBaseinfo") or state.get("cds_baseinfo"),
+            "cdsXml": artifacts.get("cdsXml") or state.get("cds_xml"),
+            "dynamicParameters": dynamic_parameters,
             "threshold": collected.get("amount_threshold", 50000),
             "timeDiff": collected.get("days_difference", 7),
         }

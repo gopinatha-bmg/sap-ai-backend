@@ -21,6 +21,7 @@ from .rule_views import (
     activate_rule,
     deploy_rule,
     rule_statistics,
+    generate_test_data,
 )
 
 urlpatterns = [
@@ -45,4 +46,5 @@ urlpatterns = [
     path("rules/<str:rule_id>/activate/", activate_rule, name='activate_rule'),
     path("rules/<str:rule_id>/deploy/", deploy_rule, name='deploy_rule'),
     path("rules/statistics/", rule_statistics, name='rule_statistics'),
+    path("generate-test-data/", generate_test_data, name='generate_test_data'),
 ]

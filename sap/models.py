@@ -28,13 +28,20 @@ class Rule(models.Model):
         ('PM', 'Plant Maintenance'),
         ('PP', 'Production Planning'),
     ]
+    LIFECYCLE_CHOICES = [
+    ('CREATED', 'Created'),
+    ('SIMULATION', 'Simulation'),
+    ('DEPLOYED', 'Deployed'),
+    ('ACTIVE', 'Active'),
+    ('ARCHIVED', 'Archived'),
+    ]
     
     # Core fields
     id = models.CharField(max_length=100, primary_key=True)
     name = models.CharField(max_length=255)
     description = models.TextField(blank=True, null=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='DRAFT')
-    lifecycle = models.CharField(max_length=20, choices=STATUS_CHOICES, default='DRAFT')
+    lifecycle = models.CharField(max_length=20, choices=LIFECYCLE_CHOICES, default='CREATED')
     
     # Rule configuration
     module = models.CharField(max_length=10, choices=MODULE_CHOICES, default='FI')
@@ -42,11 +49,14 @@ class Rule(models.Model):
     version = models.CharField(max_length=50, default='1.0.0')
     origin = models.CharField(max_length=100, blank=True, null=True)  # 'AI Architect', 'System', etc
     
-    # Thresholds stored as JSON
+    # Fields stored as JSON
     thresholds = models.JSONField(default=dict, help_text='Contains: amountThreshold, frequencyLimit, timeWindow, varianceThreshold')
+    dynamic_parameters = models.JSONField(default=dict, help_text='Contains dynamic parameters for the CDS view')
     
     # CDS/SAP code
     cds_code = models.TextField(blank=True, null=True)
+    cds_baseinfo = models.TextField(blank=True, null=True)  # Store generated baseinfo JSON for reference
+    cds_xml = models.TextField(blank=True, null=True)  # Store generated ABAP   
     
     # Metadata
     created_date = models.DateTimeField(auto_now_add=True)
@@ -96,6 +106,9 @@ class Rule(models.Model):
             'origin': self.origin,
             'thresholds': self.thresholds,
             'cdsCode': self.cds_code,
+            'cdsBaseinfo': self.cds_baseinfo,
+            'cdsXml': self.cds_xml,
+            'dynamicParameters': self.dynamic_parameters,
             'createdDate': self.created_date.isoformat(),
             'createdBy': self.created_by,
             'deployedEnv': self.deployed_env,
